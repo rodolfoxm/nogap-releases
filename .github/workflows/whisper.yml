@@ -1,0 +1,83 @@
+# Builds whisper.cpp for the NOGAP panel where the official release has no binary:
+#   - Windows x64 with Vulkan (AMD, Intel and NVIDIA GPUs; CPU fallback included)
+#   - macOS arm64 (Apple Silicon) and x64 (Intel) with Metal
+# Run it from the Actions tab (Run workflow). The binaries come out as artifacts of the run.
+name: whisper.cpp builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: whisper.cpp tag
+        default: b5454
+
+permissions:
+  contents: read
+
+env:
+  VULKAN_SDK_VERSION: 1.4.363.1
+
+jobs:
+  windows-vulkan:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ inputs.ref }}
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\vulkansdk.exe"
+          curl.exe -sSL -o $installer "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_SDK_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\$env:VULKAN_SDK_VERSION\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DWHISPER_BUILD_TESTS=OFF
+          cmake --build build --config Release -j 4 --target whisper-cli
+          $out = "whisper-vulkan-win-x64"
+          New-Item -ItemType Directory $out | Out-Null
+          Copy-Item build/bin/Release/whisper-cli.exe, build/bin/Release/*.dll $out
+          & "$out/whisper-cli.exe" --help | Select-Object -First 3
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper-vulkan-win-x64
+          path: whisper-vulkan-win-x64
+
+  macos-metal:
+    strategy:
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-13
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ inputs.ref }}
+
+      - name: Build
+        run: |
+          # Static build: one self-contained whisper-cli with the Metal shaders embedded.
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DWHISPER_BUILD_TESTS=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake --build build --config Release -j 4 --target whisper-cli
+          out=whisper-metal-mac-${{ matrix.arch }}
+          mkdir $out
+          cp build/bin/whisper-cli $out/
+          otool -L $out/whisper-cli
+          $out/whisper-cli --help | head -3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: whisper-metal-mac-${{ matrix.arch }}
+          path: whisper-metal-mac-${{ matrix.arch }}
