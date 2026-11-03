@@ -1,0 +1,67 @@
+# Builds the macOS installer (Apple Silicon) of a NOGAP version and attaches it to its release.
+# Inputs come from releases of this repository:
+#   panel-<version>  (pre-release)  nogap-panel-<version>.zip: the platform-independent part of the panel
+#                                   (CSXS, host, web, node, icons, LICENSE.txt) as built on Windows
+#   whisper-b5454    (pre-release)  whisper-metal-mac-arm64.zip, from whisper.yml
+# plus ffmpeg-static (npm) and the whisper model (Hugging Face, SHA-256 checked). The .pkg goes to
+# release v<version>, and the panel-<version> pre-release is deleted afterwards.
+name: NOGAP para Mac (.pkg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: versão do NOGAP (ex. 3.4.1)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  pkg:
+    runs-on: macos-14
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ inputs.version }}
+      MODEL_SHA256: 394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Monta a extensão
+        run: |
+          set -euo pipefail
+          gh release download "panel-$V" -p "nogap-panel-$V.zip" -D in
+          gh release download whisper-b5454 -p whisper-metal-mac-arm64.zip -D in
+          mkdir ext
+          unzip -q "in/nogap-panel-$V.zip" -d ext
+          grep -q "ExtensionBundleVersion=\"$V\"" ext/CSXS/manifest.xml
+          mkdir -p ext/bin/whisper ext/models
+          unzip -q in/whisper-metal-mac-arm64.zip -d ext/bin/whisper
+          mkdir ff
+          (cd ff && npm init -y >/dev/null && npm install --no-audit --no-fund ffmpeg-static@5.3.0)
+          cp ff/node_modules/ffmpeg-static/ffmpeg ext/bin/ffmpeg
+          curl -sSL -o ext/models/ggml-large-v3-turbo-q5_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+          echo "$MODEL_SHA256  ext/models/ggml-large-v3-turbo-q5_0.bin" | shasum -a 256 -c
+          chmod 755 ext/bin/ffmpeg ext/bin/whisper/whisper-cli
+          file ext/bin/ffmpeg ext/bin/whisper/whisper-cli
+          ext/bin/ffmpeg -version | head -1
+          ext/bin/whisper/whisper-cli --help | head -2
+          find ext -maxdepth 2 | sort
+
+      - name: Teste rápido de transcrição
+        run: |
+          ext/bin/ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=300:duration=4" -ar 16000 -ac 1 t.wav
+          ext/bin/whisper/whisper-cli -m ext/models/ggml-large-v3-turbo-q5_0.bin -f t.wav -l pt -bs 1 -bo 1 2>&1 | grep -E "ggml_metal|backend_init_gpu|total time" | head -8 || true
+
+      - name: Gera o .pkg
+        run: |
+          set -euo pipefail
+          bash .github/scripts/make-pkg.sh "$V" com.nogap.panel ext "NOGAP-$V-mac.pkg" ext/LICENSE.txt
+          pkgutil --payload-files "NOGAP-$V-mac.pkg" | grep -E "whisper-cli$|bin/ffmpeg$|manifest.xml$|\.bin$"
+          ls -l "NOGAP-$V-mac.pkg"
+          shasum -a 256 "NOGAP-$V-mac.pkg"
+
+      - name: Anexa no release
+        run: |
+          gh release upload "v$V" "NOGAP-$V-mac.pkg" --clobber
+          gh release delete "panel-$V" --cleanup-tag --yes
