@@ -19,7 +19,8 @@ permissions:
 
 jobs:
   pkg:
-    runs-on: macos-14
+    # macos-14 was retired by GitHub (Dec 2026); latest is Apple Silicon.
+    runs-on: macos-latest
     env:
       GH_TOKEN: ${{ github.token }}
       V: ${{ inputs.version }}
